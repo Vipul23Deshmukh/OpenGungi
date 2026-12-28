@@ -178,6 +178,18 @@ export function getValidMovesForPiece(
         // Occupied square: evaluate STACK / CAPTURE eligibility if within landing distance
         if (dist >= ray.minDistance && !seen.has(key)) {
           const actions = getOccupiedActions(piece, tier, occupant)
+          if (piece.type === 'TACTICIAN' && actions.includes('STACK')) {
+            const enemy = occupant.pieces.filter((p) => p.player !== piece.player)
+            const reserve = pieces.filter((p) => p.player === piece.player && p.zone === 'reserve')
+            const available = new Map<string, number>()
+            for (const p of reserve) available.set(p.type, (available.get(p.type) ?? 0) + 1)
+            if (enemy.length > 0 && enemy.every((p) => {
+              const count = available.get(p.type) ?? 0
+              if (!count) return false
+              available.set(p.type, count - 1)
+              return true
+            })) actions.push('BETRAY')
+          }
           if (actions.length > 0) {
             seen.add(key)
             moves.push({
@@ -210,6 +222,29 @@ export function getValidMovesForPiece(
   }
 
   return moves
+}
+
+/** True when the player's Marshal exists on board and cannot be captured next turn. */
+export function isMarshalSafe(pieces: readonly EnginePiece[], player: Player): boolean {
+  const marshal = pieces.find((p) => p.player === player && p.type === 'MARSHAL' && p.zone === 'board')
+  if (!marshal) return false
+  for (const enemy of pieces) {
+    if (enemy.player === player || enemy.zone !== 'board') continue
+    for (const move of getValidMovesForPiece(enemy, pieces)) {
+      if (move.file === marshal.file && move.rank === marshal.rank && move.actions.includes('CAPTURE')) return false
+    }
+  }
+  return true
+}
+
+export function getSafeMovesForPiece(piece: EnginePiece, pieces: readonly EnginePiece[]): ValidMoveSquare[] {
+  return getValidMovesForPiece(piece, pieces).flatMap((move) => {
+    const actions = move.actions.filter((action) => {
+      const result = executeMoveAction(pieces, piece.id, move.file, move.rank, action)
+      return !!result && (result.marshalCaptured || isMarshalSafe(result.pieces, piece.player))
+    })
+    return actions.length ? [{ ...move, actions }] : []
+  })
 }
 
 export function getValidMovesById(
@@ -266,6 +301,7 @@ export function executeMoveAction<T extends EnginePiece>(
     (m) => m.file === targetFile && m.rank === targetRank,
   )
   if (!valid || !valid.actions.includes(action)) return null
+  const effectiveAction = action === 'BETRAY' ? 'STACK' : action
 
   const snapshot = buildBoardSnapshot(pieces)
   const targetInfo = snapshot.get(squareKey(targetFile, targetRank))
@@ -277,7 +313,7 @@ export function executeMoveAction<T extends EnginePiece>(
   const capturedPieces: T[] = []
   let survivingTargetFriendly = 0
 
-  if (action === 'CAPTURE' && targetInfo) {
+  if (effectiveAction === 'CAPTURE' && targetInfo) {
     // Re-index any friendly pieces preserved underneath the attacking piece
     for (const tp of targetInfo.pieces) {
       if (tp.player !== moving.player) {
@@ -291,9 +327,9 @@ export function executeMoveAction<T extends EnginePiece>(
   }
 
   const newStackIndex =
-    action === 'MOVE'
+    effectiveAction === 'MOVE'
       ? 0
-      : action === 'STACK'
+      : effectiveAction === 'STACK'
         ? targetInfo?.pieces.length ?? 0
         : survivingTargetFriendly
 
@@ -344,6 +380,26 @@ export function executeMoveAction<T extends EnginePiece>(
 
     return p
   })
+
+  if (action === 'BETRAY' && targetInfo) {
+    const enemyPieces = targetInfo.pieces.filter((p) => p.player !== moving.player)
+    const reserveByType = new Map<string, T[]>()
+    for (const p of nextPieces) if (p.player === moving.player && p.zone === 'reserve') {
+      const list = reserveByType.get(p.type) ?? []
+      list.push(p)
+      reserveByType.set(p.type, list)
+    }
+    for (const enemy of enemyPieces) {
+      const replacement = reserveByType.get(enemy.type)?.shift()
+      if (!replacement) return null
+      const idx = nextPieces.findIndex((p) => p.id === enemy.id)
+      nextPieces[idx] = { ...nextPieces[idx], zone: 'captured', stack: 0 }
+      const reserveIndex = nextPieces.findIndex((p) => p.id === replacement.id)
+      nextPieces[reserveIndex] = { ...nextPieces[reserveIndex], zone: 'board', file: targetFile, rank: targetRank, stack: enemy.stack }
+      const originalEnemy = pieces.find((p) => p.id === enemy.id)
+      if (originalEnemy) capturedPieces.push(originalEnemy)
+    }
+  }
 
   return {
     pieces: nextPieces,
@@ -432,6 +488,43 @@ export function getValidArataSquares(
   return squares
 }
 
+/** Legal Advanced-mode draft squares: any empty square or friendly tower in home ranks. */
+export function getValidSetupSquares(player: Player, pieces: readonly EnginePiece[]): ArataSquare[] {
+  const snapshot = buildBoardSnapshot(pieces)
+  const homeRanks = player === 'black' ? [0, 1, 2] : [6, 7, 8]
+  const squares: ArataSquare[] = []
+  for (const rank of homeRanks) for (let file = 0; file < BOARD_SIZE; file++) {
+    const occupant = snapshot.get(squareKey(file, rank))
+    if (!occupant) {
+      squares.push({ file, rank, targetHeight: 0, action: 'ARATA' })
+    } else if (occupant.topPiece.player === player && occupant.topPiece.type !== 'MARSHAL' && occupant.height < MAX_TOWER_HEIGHT) {
+      squares.push({ file, rank, targetHeight: occupant.height as 1 | 2, action: 'ARATA' })
+    }
+  }
+  return squares
+}
+
+/** Places one reserve piece during the free setup draft (Marshal must be first). */
+export function executeSetupPlacement<T extends EnginePiece>(
+  pieces: readonly T[], pieceId: string, targetFile: number, targetRank: number,
+): ArataResult<T> | null {
+  const piece = pieces.find((p) => p.id === pieceId)
+  if (!piece || piece.zone !== 'reserve') return null
+  const hasAnyBoardPiece = pieces.some((p) => p.player === piece.player && p.zone === 'board')
+  if (!hasAnyBoardPiece && piece.type !== 'MARSHAL') return null
+  if (hasAnyBoardPiece && piece.type === 'MARSHAL') return null
+  const square = getValidSetupSquares(piece.player, pieces).find((sq) => sq.file === targetFile && sq.rank === targetRank)
+  if (!square) return null
+  const deployedPiece: T = { ...piece, zone: 'board', file: targetFile, rank: targetRank, stack: square.targetHeight }
+  return {
+    pieces: pieces.map((p) => p.id === pieceId ? deployedPiece : p),
+    action: 'ARATA',
+    newTier: clampTier(square.targetHeight + 1),
+    deployedPiece,
+    capturedPieces: [],
+  }
+}
+
 /**
  * Pure state transition executing an `ARATA` reserve deployment.
  * Returns null if the piece is not in reserve or destination is illegal.
@@ -441,6 +534,7 @@ export function executeArata<T extends EnginePiece>(
   pieceId: string,
   targetFile: number,
   targetRank: number,
+  betray = false,
 ): ArataResult<T> | null {
   const piece = pieces.find((p) => p.id === pieceId)
   if (!piece || piece.zone !== 'reserve') return null
@@ -449,6 +543,22 @@ export function executeArata<T extends EnginePiece>(
     (sq) => sq.file === targetFile && sq.rank === targetRank,
   )
   if (!legal) return null
+
+  const target = buildBoardSnapshot(pieces).get(squareKey(targetFile, targetRank))
+  const enemyPieces = target?.pieces.filter((p) => p.player !== piece.player) ?? []
+  const available = new Map<string, number>()
+  for (const p of pieces) {
+    if (p.id !== pieceId && p.player === piece.player && p.zone === 'reserve') {
+      available.set(p.type, (available.get(p.type) ?? 0) + 1)
+    }
+  }
+  const canBetray = piece.type === 'TACTICIAN' && enemyPieces.length > 0 && enemyPieces.every((p) => {
+    const count = available.get(p.type) ?? 0
+    if (!count) return false
+    available.set(p.type, count - 1)
+    return true
+  })
+  if (betray && !canBetray) return null
 
   const newStack = legal.targetHeight
   const deployedPiece: T = {
@@ -459,14 +569,58 @@ export function executeArata<T extends EnginePiece>(
     stack: newStack,
   }
 
-  const nextPieces = pieces.map((p) => (p.id === pieceId ? deployedPiece : p))
+  const reserveByType = new Map<string, T[]>()
+  if (betray) for (const p of pieces) {
+    if (p.id !== pieceId && p.player === piece.player && p.zone === 'reserve') {
+      const list = reserveByType.get(p.type) ?? []
+      list.push(p)
+      reserveByType.set(p.type, list)
+    }
+  }
+  const capturedPieces: T[] = []
+  const replacements = new Map<string, T>()
+  if (betray) for (const enemy of enemyPieces) {
+    const replacement = reserveByType.get(enemy.type)?.shift()!
+    replacements.set(replacement.id, { ...replacement, zone: 'board', file: targetFile, rank: targetRank, stack: enemy.stack })
+    capturedPieces.push(pieces.find((p) => p.id === enemy.id)!)
+  }
+  const nextPieces = pieces.map((p) => {
+    if (p.id === pieceId) return deployedPiece
+    if (betray && capturedPieces.some((captured) => captured.id === p.id)) return { ...p, zone: 'captured' as const, stack: 0 }
+    const replacement = replacements.get(p.id)
+    if (replacement) return replacement
+    return p
+  })
 
   return {
     pieces: nextPieces,
     action: 'ARATA',
     newTier: clampTier(newStack + 1),
     deployedPiece,
+    capturedPieces,
   }
+}
+
+/** Mate is the absence of any move or Arata that leaves the Marshal safe. */
+export function getMateResult(pieces: readonly EnginePiece[], player: Player): { winner: Player; reason: string } | null {
+  if (pieces.some((p) => p.player === player && p.type === 'MARSHAL' && p.zone === 'captured')) return null
+  for (const piece of pieces) {
+    if (piece.player !== player || piece.zone !== 'board') continue
+    for (const move of getSafeMovesForPiece(piece, pieces)) {
+      if (move.actions.length) return null
+    }
+  }
+  for (const piece of pieces) {
+    if (piece.player !== player || piece.zone !== 'reserve') continue
+    for (const square of getValidArataSquares(player, pieces)) {
+      const normal = executeArata(pieces, piece.id, square.file, square.rank)
+      if (normal && isMarshalSafe(normal.pieces, player)) return null
+      const betrayal = executeArata(pieces, piece.id, square.file, square.rank, true)
+      if (betrayal && isMarshalSafe(betrayal.pieces, player)) return null
+    }
+  }
+  const winner = nextPlayer(player)
+  return { winner, reason: `${player === 'black' ? 'Black' : 'Ivory'} has no move that keeps their Marshal safe (mate)` }
 }
 
 /**

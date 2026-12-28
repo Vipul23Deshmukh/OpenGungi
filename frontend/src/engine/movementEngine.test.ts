@@ -1,21 +1,29 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { PIECE_ORDER, type PieceType } from '../config/pieces.ts'
+import { createInitialPieces, PIECE_INVENTORY } from '../config/exhibition.ts'
 import type { Player } from '../types/exhibition.ts'
 import { MOVEMENT_PATTERNS } from './movementConfig.ts'
 import {
   executeArata,
+  executeSetupPlacement,
   executeMoveAction,
+  getMateResult,
+  getSafeMovesForPiece,
   getForwardLimitRank,
   getPieceTier,
   getValidArataSquares,
   getValidMovesForPiece,
+  getValidSetupSquares,
   isValidMoveTarget,
+  isMarshalSafe,
   nextPlayer,
   orientDirection,
   squareKey,
 } from './movementEngine.ts'
 import type { EnginePiece } from './types.ts'
+import { positionKey, recordPosition, useGungiStore } from '../store/useGungiStore.ts'
+import { chooseAiAction, evaluateAiPosition, getAiCandidates, searchAiAction, simulateAiAction } from '../ai/basicAi.ts'
 
 function makePiece(
   type: PieceType,
@@ -26,6 +34,10 @@ function makePiece(
   id = `${player}-${type}-${file}-${rank}-${stack}`,
 ): EnginePiece {
   return { id, type, player, zone: 'board', file, rank, stack }
+}
+
+function asExhibitionPiece(piece: EnginePiece) {
+  return { ...piece, motion: 'settle' as const }
 }
 
 /**
@@ -239,6 +251,33 @@ describe('Gungi 2022 Movement Engine', () => {
   })
 
   describe('Stacking (Tsuke) and Capturing rules', () => {
+    it('offers optional all-or-nothing Tactician betrayal for a mixed tower when every matching piece is in reserve', () => {
+      const tacticianBase = makePiece('SOLDIER', 2, 2, 'black', 0, 'tact-base')
+      const tactician = makePiece('TACTICIAN', 2, 2, 'black', 1, 'tact')
+      const targetBottom = makePiece('SOLDIER', 2, 4, 'white', 0, 'enemy-soldier')
+      const targetFriendly = makePiece('KNIGHT', 2, 4, 'black', 1, 'friendly-knight')
+      const reserveSoldier = { ...makePiece('SOLDIER', -1, -1, 'black', 0, 'reserve-soldier'), zone: 'reserve' as const }
+      const pieces = [tacticianBase, tactician, targetBottom, targetFriendly, reserveSoldier]
+      const move = getValidMovesForPiece(tactician, pieces).find((m) => m.file === 2 && m.rank === 4)!
+      assert.ok(move.actions.includes('STACK'))
+      assert.ok(move.actions.includes('BETRAY'))
+      const result = executeMoveAction(pieces, tactician.id, 2, 4, 'BETRAY')!
+      assert.equal(result.pieces.find((p) => p.id === 'enemy-soldier')?.zone, 'captured')
+      assert.equal(result.pieces.find((p) => p.id === 'reserve-soldier')?.stack, 0)
+      assert.equal(result.pieces.find((p) => p.id === 'reserve-soldier')?.zone, 'board')
+      assert.equal(result.pieces.find((p) => p.id === 'friendly-knight')?.zone, 'board')
+    })
+
+    it('does not offer betrayal unless matching reserves cover every enemy piece in the tower', () => {
+      const tactician = makePiece('TACTICIAN', 2, 2, 'black', 0, 'tact')
+      const enemy = makePiece('SOLDIER', 2, 4, 'white', 0, 'enemy')
+      const pieces = [tactician, enemy]
+      const move = getValidMovesForPiece(tactician, pieces).find((m) => m.file === 2 && m.rank === 4)!
+      assert.ok(move.actions.includes('STACK'))
+      assert.equal(move.actions.includes('BETRAY'), false)
+      assert.equal(executeMoveAction(pieces, tactician.id, 2, 4, 'BETRAY'), null)
+    })
+
     it('allows friendly stacking (Tsuke) up to height 3, rejects stacking onto height 3', () => {
       const attacker = makeTower('SOLDIER', 4, 3, 1, 'black')
       const friend = makeTower('SAMURAI', 4, 4, 1, 'black')
@@ -361,6 +400,57 @@ describe('Gungi 2022 Movement Engine', () => {
     })
   })
 
+  describe('Marshal safety and victory conditions', () => {
+    it('recognizes a threatened Marshal and keeps only safe escape actions', () => {
+      const marshal = makePiece('MARSHAL', 4, 4, 'black', 0, 'black-marshal')
+      const enemyGeneral = makePiece('GENERAL', 0, 4, 'white', 0, 'white-general')
+      const enemyMarshal = makePiece('MARSHAL', 8, 8, 'white', 0, 'white-marshal')
+      const pieces = [marshal, enemyGeneral, enemyMarshal]
+      assert.equal(isMarshalSafe(pieces, 'black'), false)
+      const safeMoves = getSafeMovesForPiece(marshal, pieces)
+      assert.ok(safeMoves.some((move) => move.file === 4 && move.rank === 5))
+      assert.equal(safeMoves.some((move) => move.file === 3 && move.rank === 4), false)
+      assert.equal(getMateResult(pieces, 'black'), null)
+    })
+
+    it('declares mate when no move leaves the Marshal safe, including while already threatened', () => {
+      const marshal = makePiece('MARSHAL', 4, 4, 'black', 0, 'black-marshal')
+      const threats = [
+        makePiece('GENERAL', 0, 4, 'white', 0, 'west-general'),
+        makePiece('GENERAL', 4, 0, 'white', 0, 'south-general'),
+        makePiece('LIEUTENANT_GENERAL', 0, 0, 'white', 0, 'nw-lieutenant'),
+        makePiece('LIEUTENANT_GENERAL', 0, 8, 'white', 0, 'sw-lieutenant'),
+        makePiece('MARSHAL', 8, 8, 'white', 0, 'white-marshal'),
+      ]
+      const pieces = [marshal, ...threats]
+      assert.equal(isMarshalSafe(pieces, 'black'), false)
+      assert.deepEqual(getMateResult(pieces, 'black'), {
+        winner: 'white',
+        reason: 'Black has no move that keeps their Marshal safe (mate)',
+      })
+    })
+
+    it('recognizes Marshal capture as an immediate win', () => {
+      const attacker = makePiece('GENERAL', 4, 2, 'black', 0, 'attacker')
+      const target = makePiece('MARSHAL', 4, 4, 'white', 0, 'target-marshal')
+      const result = executeMoveAction([attacker, target], attacker.id, 4, 4, 'CAPTURE')!
+      assert.equal(result.marshalCaptured, true)
+      assert.equal(result.winner, 'black')
+    })
+
+    it('does not allow a move that exposes its own Marshal to capture', () => {
+      const marshal = makePiece('MARSHAL', 4, 4, 'black', 0, 'black-marshal')
+      const blocker = makePiece('GENERAL', 4, 3, 'black', 0, 'blocker')
+      const attacker = makePiece('GENERAL', 4, 0, 'white', 0, 'attacker')
+      const enemyMarshal = makePiece('MARSHAL', 8, 8, 'white', 0, 'white-marshal')
+      const pieces = [marshal, blocker, attacker, enemyMarshal]
+      assert.equal(isMarshalSafe(pieces, 'black'), true)
+      const exposing = executeMoveAction(pieces, blocker.id, 3, 3, 'MOVE')!
+      assert.equal(isMarshalSafe(exposing.pieces, 'black'), false)
+      assert.ok(!getSafeMovesForPiece(blocker, pieces).some((m) => m.file === 3 && m.rank === 3))
+    })
+  })
+
   describe('Arata (新) reserve deployment rules', () => {
     function makeReserve(type: PieceType, player: Player, id = `res-${player}-${type}`): EnginePiece {
       return { id, type, player, zone: 'reserve', file: -1, rank: -1, stack: 0 }
@@ -442,5 +532,676 @@ describe('Gungi 2022 Movement Engine', () => {
       assert.equal(nextPlayer('black'), 'white')
       assert.equal(nextPlayer('white'), 'black')
     })
+
+    it('allows Arata Tactician betrayal, preserving tiers and capturing exchanged pieces', () => {
+      const anchor = makePiece('SOLDIER', 4, 2, 'black', 0, 'anchor')
+      const enemy = makePiece('SOLDIER', 4, 3, 'white', 0, 'enemy-soldier')
+      const friendly = makePiece('KNIGHT', 4, 3, 'black', 1, 'friendly-knight')
+      const tactician = { ...makePiece('TACTICIAN', -1, -1, 'black', 0, 'reserve-tact'), zone: 'reserve' as const }
+      const matching = { ...makePiece('SOLDIER', -1, -1, 'black', 0, 'reserve-soldier'), zone: 'reserve' as const }
+      const pieces = [anchor, enemy, friendly, tactician, matching]
+      const betrayed = executeArata(pieces, tactician.id, 4, 3, true)!
+      assert.equal(betrayed.pieces.find((p) => p.id === enemy.id)?.zone, 'captured')
+      assert.equal(betrayed.pieces.find((p) => p.id === friendly.id)?.stack, 1)
+      assert.equal(betrayed.pieces.find((p) => p.id === matching.id)?.zone, 'board')
+      assert.equal(betrayed.pieces.find((p) => p.id === matching.id)?.stack, 0)
+      assert.equal(betrayed.pieces.find((p) => p.id === tactician.id)?.stack, 2)
+      assert.deepEqual(betrayed.capturedPieces.map((p) => p.id), [enemy.id])
+      assert.equal(betrayed.pieces.find((p) => p.id === tactician.id)?.player, 'black')
+    })
+
+    it('rejects Arata betrayal without every matching reserve piece while allowing ordinary Arata', () => {
+      const anchor = makePiece('SOLDIER', 4, 2, 'black', 0, 'anchor')
+      const enemySoldier = makePiece('SOLDIER', 4, 3, 'white', 0, 'enemy-soldier')
+      const friendlyKnight = makePiece('KNIGHT', 4, 3, 'black', 1, 'friendly-knight')
+      const tactician = { ...makePiece('TACTICIAN', -1, -1, 'black', 0, 'reserve-tact'), zone: 'reserve' as const }
+      const matching = { ...makePiece('LANCER', -1, -1, 'black', 0, 'reserve-lancer'), zone: 'reserve' as const }
+      const pieces = [anchor, enemySoldier, friendlyKnight, tactician, matching]
+      assert.equal(executeArata(pieces, tactician.id, 4, 3, true), null)
+      const ordinary = executeArata(pieces, tactician.id, 4, 3)!
+      assert.equal(ordinary.capturedPieces.length, 0)
+      assert.equal(ordinary.pieces.find((p) => p.id === enemySoldier.id)?.zone, 'board')
+    })
   })
 })
+
+describe('Store game-over and repetition guards', () => {
+  it('plays a local click-style move, resolves capture, and alternates active-player turns', () => {
+    const blackMarshal = asExhibitionPiece(makePiece('MARSHAL', 0, 0, 'black', 0, 'local-black-marshal'))
+    const blackGeneral = asExhibitionPiece(makePiece('GENERAL', 4, 4, 'black', 0, 'local-black-general'))
+    const whiteMarshal = asExhibitionPiece(makePiece('MARSHAL', 8, 8, 'white', 0, 'local-white-marshal'))
+    const whiteSoldier = asExhibitionPiece(makePiece('SOLDIER', 4, 5, 'white', 0, 'local-white-soldier'))
+    useGungiStore.setState({
+      phase: 'play', playMode: 'local', currentTurn: 'black', gameOver: null,
+      pieces: [blackMarshal, blackGeneral, whiteMarshal, whiteSoldier], capturedPieces: [],
+      selectedId: null, selectedReserveId: null, validMoves: [], pendingChoice: null,
+      pendingArataChoice: null, positionHistory: {},
+    })
+
+    useGungiStore.getState().selectPiece(blackGeneral.id)
+    assert.ok(useGungiStore.getState().validMoves.some((move) => move.file === 4 && move.rank === 5 && move.actions.includes('CAPTURE')))
+    useGungiStore.getState().moveSelectedTo(4, 5)
+    assert.deepEqual(useGungiStore.getState().pendingChoice?.actions, ['STACK', 'CAPTURE'])
+    useGungiStore.getState().resolvePendingChoice('CAPTURE')
+
+    let state = useGungiStore.getState()
+    assert.equal(state.currentTurn, 'white')
+    assert.equal(state.pieces.find((piece) => piece.id === whiteSoldier.id)?.zone, 'captured')
+    assert.ok(state.capturedPieces.some((piece) => piece.id === whiteSoldier.id))
+
+    state.selectPiece(blackGeneral.id)
+    assert.equal(useGungiStore.getState().selectedId, null, 'the inactive player cannot select a piece')
+    useGungiStore.getState().selectPiece(whiteMarshal.id)
+    useGungiStore.getState().moveSelectedTo(7, 8)
+    state = useGungiStore.getState()
+    assert.equal(state.currentTurn, 'black')
+    assert.equal(state.pieces.find((piece) => piece.id === whiteMarshal.id)?.file, 7)
+  })
+
+  it('ignores every game action and repeated resignation after game over', () => {
+    const initial = useGungiStore.getState()
+    const reservePieces = createInitialPieces()
+    const boardPiece = { ...reservePieces[0], zone: 'board' as const, file: 4, rank: 0, heldBy: null }
+    const reservePiece = reservePieces[1]
+    useGungiStore.setState({
+      pieces: [boardPiece, ...reservePieces.slice(1)],
+      gameOver: { winner: 'black', reason: 'fixture over' },
+      currentTurn: 'black',
+      selectedId: boardPiece.id,
+      selectedReserveId: reservePiece.id,
+      pendingChoice: { pieceId: boardPiece.id, file: boardPiece.file, rank: boardPiece.rank, actions: ['MOVE'] },
+      pendingArataChoice: { pieceId: reservePiece.id, file: 0, rank: 0 },
+    })
+    const before = useGungiStore.getState()
+    const protectedState = {
+      pieces: before.pieces,
+      capturedPieces: before.capturedPieces,
+      currentTurn: before.currentTurn,
+      gameOver: before.gameOver,
+      positionHistory: before.positionHistory,
+      selectedId: before.selectedId,
+      selectedReserveId: before.selectedReserveId,
+      pendingChoice: before.pendingChoice,
+      pendingArataChoice: before.pendingArataChoice,
+    }
+
+    before.selectPiece(boardPiece.id)
+    before.selectReservePiece(reservePiece.id)
+    before.moveSelectedTo(0, 0)
+    before.deployReserveTo(0, 0)
+    before.stackSelectedTo(0, 0)
+    before.captureSelectedTo(0, 0)
+    before.resolvePendingChoice('MOVE')
+    before.resolveArataBetrayal(true)
+    before.cancelPendingChoice()
+    before.resign()
+
+    const after = useGungiStore.getState()
+    assert.deepEqual({
+      pieces: after.pieces,
+      capturedPieces: after.capturedPieces,
+      currentTurn: after.currentTurn,
+      gameOver: after.gameOver,
+      positionHistory: after.positionHistory,
+      selectedId: after.selectedId,
+      selectedReserveId: after.selectedReserveId,
+      pendingChoice: after.pendingChoice,
+      pendingArataChoice: after.pendingArataChoice,
+    }, protectedState)
+  })
+
+  it('declares draw exactly on the fourth occurrence of the same full position', () => {
+    const pieces = [
+      asExhibitionPiece(makePiece('MARSHAL', 0, 0, 'black', 0, 'bm')),
+      asExhibitionPiece(makePiece('MARSHAL', 8, 8, 'white', 0, 'wm')),
+      { ...asExhibitionPiece(makePiece('KNIGHT', -1, -1, 'black', 0, 'hand-knight')), zone: 'reserve' as const },
+    ]
+    let history: Record<string, number> = {}
+    for (let occurrence = 1; occurrence <= 4; occurrence++) {
+      const result = recordPosition(history, pieces, 'black')
+      history = result.history
+      assert.equal(result.draw, occurrence === 4)
+    }
+  })
+
+  it('distinguishes board layout, tower tiers, reserves and side to move', () => {
+    const base = [
+      asExhibitionPiece(makePiece('MARSHAL', 0, 0, 'black', 0, 'bm')),
+      asExhibitionPiece(makePiece('MARSHAL', 8, 8, 'white', 0, 'wm')),
+      { ...asExhibitionPiece(makePiece('KNIGHT', -1, -1, 'black', 0, 'hand-knight')), zone: 'reserve' as const },
+    ]
+    const baseKey = positionKey(base, 'black')
+    const variants = [
+      [asExhibitionPiece(makePiece('MARSHAL', 1, 0, 'black', 0, 'bm')), ...base.slice(1)],
+      [asExhibitionPiece(makePiece('MARSHAL', 0, 0, 'black', 1, 'bm')), ...base.slice(1)],
+      [base[0], base[1], { ...asExhibitionPiece(makePiece('LANCER', -1, -1, 'black', 0, 'hand-lancer')), zone: 'reserve' as const }],
+    ]
+    for (const variant of variants) {
+      const result = recordPosition({ [baseKey]: 3 }, variant, 'black')
+      assert.equal(result.draw, false)
+      assert.equal(Object.values(result.history).reduce((sum, count) => sum + count, 0), 4)
+    }
+    assert.notEqual(positionKey(base, 'black'), positionKey(base, 'white'))
+    assert.equal(recordPosition({ [baseKey]: 3 }, base, 'white').draw, false)
+  })
+})
+
+describe('Official free setup draft', () => {
+  it('places both Marshals through board-click dispatch and continues alternating setup', () => {
+    const store = useGungiStore
+    store.getState().resetBoard()
+    store.getState().selectSetupFirstPlayer('black')
+    const reserve = (player: Player, type: PieceType) => store.getState().pieces.find((piece) => piece.player === player && piece.type === type && piece.zone === 'reserve')!
+
+    const blackMarshal = reserve('black', 'MARSHAL')
+    store.getState().selectReservePiece(blackMarshal.id)
+    store.getState().moveSelectedTo(4, 3)
+    assert.equal(store.getState().pieces.find((piece) => piece.id === blackMarshal.id)?.zone, 'reserve', 'Black Marshal rejects a square outside home ranks')
+    store.getState().moveSelectedTo(4, 0)
+    assert.equal(store.getState().pieces.find((piece) => piece.id === blackMarshal.id)?.zone, 'board')
+    assert.equal(store.getState().currentTurn, 'white')
+
+    const whiteMarshal = reserve('white', 'MARSHAL')
+    store.getState().selectReservePiece(whiteMarshal.id)
+    store.getState().moveSelectedTo(4, 5)
+    assert.equal(store.getState().pieces.find((piece) => piece.id === whiteMarshal.id)?.zone, 'reserve', 'Ivory Marshal rejects a square outside home ranks')
+    store.getState().moveSelectedTo(4, 8)
+    assert.equal(store.getState().pieces.find((piece) => piece.id === whiteMarshal.id)?.zone, 'board')
+    assert.equal(store.getState().currentTurn, 'black')
+
+    store.getState().selectReservePiece(reserve('black', 'SOLDIER').id)
+    store.getState().moveSelectedTo(3, 1)
+    assert.equal(store.getState().currentTurn, 'white')
+    store.getState().selectReservePiece(reserve('white', 'SOLDIER').id)
+    store.getState().moveSelectedTo(3, 7)
+    assert.equal(store.getState().currentTurn, 'black')
+    store.getState().finishSetup()
+    store.getState().finishSetup()
+    assert.equal(store.getState().phase, 'play')
+    assert.equal(store.getState().currentTurn, 'black')
+  })
+
+  it('creates each player inventory in reserve with exactly 25 pieces', () => {
+    const pieces = createInitialPieces()
+    for (const player of ['black', 'white'] as const) {
+      const side = pieces.filter((piece) => piece.player === player)
+      assert.equal(side.length, 25)
+      assert.ok(side.every((piece) => piece.zone === 'reserve'))
+      for (const [type, count] of Object.entries(PIECE_INVENTORY)) {
+        assert.equal(side.filter((piece) => piece.type === type).length, count)
+      }
+    }
+  })
+
+  it('requires a Marshal first and restricts draft placements to home ranks', () => {
+    const blackMarshal = { ...makePiece('MARSHAL', -1, -1, 'black', 0, 'setup-bm'), zone: 'reserve' as const }
+    const blackSoldier = { ...makePiece('SOLDIER', -1, -1, 'black', 0, 'setup-bs'), zone: 'reserve' as const }
+    const pieces = [blackMarshal, blackSoldier]
+    assert.equal(executeSetupPlacement(pieces, blackSoldier.id, 2, 0), null)
+    const placed = executeSetupPlacement(pieces, blackMarshal.id, 4, 0)!
+    assert.equal(placed.pieces.find((p) => p.id === blackMarshal.id)?.zone, 'board')
+    assert.equal(executeSetupPlacement(placed.pieces, blackSoldier.id, 2, 3), null)
+    assert.ok(getValidSetupSquares('black', placed.pieces).every((square) => square.rank <= 2))
+  })
+
+  it('alternates placements, permits the first player to finish early, and starts play after the second finishes', () => {
+    const store = useGungiStore
+    store.getState().resetBoard()
+    const reserve = (player: Player, type: PieceType) => store.getState().pieces.find((p) => p.player === player && p.type === type && p.zone === 'reserve')!
+    store.getState().selectReservePiece(reserve('black', 'MARSHAL').id)
+    store.getState().deployReserveTo(4, 0)
+    assert.equal(store.getState().pieces.filter((piece) => piece.zone === 'board').length, 0, 'setup remains locked until toss result is entered')
+    store.getState().selectSetupFirstPlayer('black')
+    assert.equal(store.getState().currentTurn, 'black')
+    store.getState().selectReservePiece(reserve('black', 'MARSHAL').id)
+    store.getState().deployReserveTo(4, 0)
+    assert.equal(store.getState().currentTurn, 'white')
+    store.getState().selectReservePiece(reserve('white', 'MARSHAL').id)
+    store.getState().deployReserveTo(4, 8)
+    assert.equal(store.getState().currentTurn, 'black')
+    store.getState().finishSetup()
+    assert.equal(store.getState().setupDone.black, true)
+    assert.equal(store.getState().currentTurn, 'white')
+    store.getState().selectReservePiece(reserve('white', 'SOLDIER').id)
+    store.getState().deployReserveTo(4, 7)
+    assert.equal(store.getState().currentTurn, 'white')
+    store.getState().finishSetup()
+    assert.equal(store.getState().phase, 'play')
+    assert.equal(store.getState().currentTurn, 'black')
+    assert.equal(store.getState().pieces.filter((piece) => piece.player === 'black' && piece.zone === 'reserve').length, 24)
+    const blackMarshal = store.getState().pieces.find((piece) => piece.player === 'black' && piece.type === 'MARSHAL' && piece.zone === 'board')!
+    store.getState().selectPiece(blackMarshal.id)
+    store.getState().moveSelectedTo(5, 0)
+    assert.equal(store.getState().currentTurn, 'white')
+    const whiteMarshal = store.getState().pieces.find((piece) => piece.player === 'white' && piece.type === 'MARSHAL' && piece.zone === 'board')!
+    store.getState().selectPiece(whiteMarshal.id)
+    store.getState().moveSelectedTo(3, 8)
+    assert.equal(store.getState().currentTurn, 'black')
+  })
+
+  it('uses Ivory as setup and first movement player when its Marshal lands closer', () => {
+    const store = useGungiStore
+    store.getState().resetBoard()
+    store.getState().selectSetupFirstPlayer('white')
+    assert.equal(store.getState().currentTurn, 'white')
+    const reserve = (player: Player) => store.getState().pieces.find((piece) => piece.player === player && piece.type === 'MARSHAL' && piece.zone === 'reserve')!
+    store.getState().selectReservePiece(reserve('white').id)
+    store.getState().deployReserveTo(4, 8)
+    assert.equal(store.getState().currentTurn, 'black')
+    store.getState().selectReservePiece(reserve('black').id)
+    store.getState().deployReserveTo(4, 0)
+    store.getState().finishSetup()
+    assert.equal(store.getState().currentTurn, 'black')
+    store.getState().finishSetup()
+    assert.equal(store.getState().phase, 'play')
+    assert.equal(store.getState().currentTurn, 'white')
+    assert.equal(store.getState().setupFirstPlayer, 'white')
+  })
+
+  it('restarts an unfinished setup without carrying selections or position history forward', () => {
+    const store = useGungiStore
+    const setupPieces = createInitialPieces()
+    store.setState({
+      phase: 'setup',
+      setupDone: { black: true, white: false },
+      currentTurn: 'white',
+      pieces: [{ ...setupPieces[0], zone: 'board', file: 4, rank: 0, heldBy: null }, ...setupPieces.slice(1)],
+      capturedPieces: [{ ...setupPieces[1], zone: 'captured' }],
+      positionHistory: { stale: 3 },
+      selectedId: 'old-piece',
+      selectedReserveId: 'old-reserve',
+      pendingChoice: { pieceId: 'old-piece', file: 1, rank: 1, actions: ['MOVE'] },
+      pendingArataChoice: { pieceId: 'old-reserve', file: 1, rank: 1 },
+      hoveredId: 'old-piece',
+      hoveredSquare: { file: 1, rank: 1 },
+    })
+    store.getState().resetBoard()
+    assertFreshMatchState()
+  })
+
+  it('restarts a completed match and clears captures, winner, reserves, and repetition history', () => {
+    const store = useGungiStore
+    const finishedPieces = createInitialPieces()
+    store.setState({
+      phase: 'play',
+      setupDone: { black: true, white: true },
+      currentTurn: 'white',
+      pieces: finishedPieces.map((piece, index) => index === 0 ? { ...piece, zone: 'captured' as const } : piece),
+      capturedPieces: [{ ...finishedPieces[0], zone: 'captured' }],
+      gameOver: { winner: 'black', reason: 'fixture win' },
+      positionHistory: { stale: 4 },
+      selectedId: 'old-piece',
+      selectedReserveId: 'old-reserve',
+      pendingChoice: { pieceId: 'old-piece', file: 1, rank: 1, actions: ['MOVE'] },
+      pendingArataChoice: { pieceId: 'old-reserve', file: 1, rank: 1 },
+    })
+    store.getState().resetBoard()
+    assertFreshMatchState()
+  })
+})
+
+describe('Basic local AI', () => {
+  const aiState = (pieces: EnginePiece[], gameOver: unknown | null = null) => ({
+    pieces, currentTurn: 'black' as const, phase: 'play' as const, gameOver,
+  })
+
+  it('scores Marshal safety, safe escape options, and exposed valuable pieces consistently', () => {
+    const safe = [makePiece('MARSHAL', 4, 4, 'black'), makePiece('MARSHAL', 8, 8, 'white')]
+    const threatened = [
+      makePiece('MARSHAL', 4, 4, 'black'), makePiece('GENERAL', 0, 4, 'white'), makePiece('MARSHAL', 8, 8, 'white'),
+    ]
+    assert.ok(evaluateAiPosition(safe, 'black') > evaluateAiPosition(threatened, 'black'))
+
+    const safelyAdvanced = [
+      makePiece('MARSHAL', 0, 0, 'black'), makePiece('LIEUTENANT_GENERAL', 5, 5, 'black'),
+      makePiece('GENERAL', 4, 8, 'white'), makePiece('MARSHAL', 8, 8, 'white'),
+    ]
+    const exposedAdvanced = safelyAdvanced.map((piece) => piece.id === 'white-GENERAL-4-8-0'
+      ? { ...piece, file: 5 }
+      : piece)
+    assert.ok(evaluateAiPosition(safelyAdvanced, 'black') > evaluateAiPosition(exposedAdvanced, 'black'))
+  })
+
+  it('rewards mobile tower formations and safely reachable board space', () => {
+    const stacked = [
+      makePiece('MARSHAL', 0, 0, 'black'), makePiece('SOLDIER', 4, 4, 'black', 0),
+      makePiece('GENERAL', 4, 4, 'black', 1), makePiece('MARSHAL', 8, 8, 'white'),
+    ]
+    const split = [
+      makePiece('MARSHAL', 0, 0, 'black'), makePiece('SOLDIER', 4, 4, 'black'),
+      makePiece('GENERAL', 5, 5, 'black'), makePiece('MARSHAL', 8, 8, 'white'),
+    ]
+    assert.ok(evaluateAiPosition(stacked, 'black') > evaluateAiPosition(split, 'black'))
+
+    const open = [
+      makePiece('MARSHAL', 0, 0, 'black'), makePiece('GENERAL', 4, 4, 'black'),
+      ...[[0, 6], [1, 6], [2, 6], [3, 6]].map(([file, rank], i) => makePiece('SOLDIER', file, rank, 'black', 0, `control-open-${i}`)),
+      makePiece('MARSHAL', 8, 8, 'white'),
+    ]
+    const crowded = [
+      makePiece('MARSHAL', 0, 0, 'black'), makePiece('GENERAL', 4, 4, 'black'),
+      ...[[4, 3], [4, 5], [3, 4], [5, 4]].map(([file, rank], i) => makePiece('SOLDIER', file, rank, 'black', 0, `control-crowded-${i}`)),
+      makePiece('MARSHAL', 8, 8, 'white'),
+    ]
+    assert.ok(evaluateAiPosition(open, 'black') > evaluateAiPosition(crowded, 'black'))
+  })
+
+  it('values unexposed advancement and legal reserve deployment flexibility without extra material', () => {
+    const backward = [
+      makePiece('MARSHAL', 0, 0, 'black'), makePiece('GENERAL', 5, 2, 'black'),
+      makePiece('GENERAL', 4, 8, 'white'), makePiece('MARSHAL', 8, 8, 'white'),
+    ]
+    const advanced = backward.map((piece) => piece.id === 'black-GENERAL-5-2-0' ? { ...piece, rank: 5 } : piece)
+    assert.ok(evaluateAiPosition(advanced, 'black') > evaluateAiPosition(backward, 'black'))
+
+    const reserveBase = [makePiece('MARSHAL', 0, 0, 'black'), makePiece('MARSHAL', 8, 8, 'white')]
+    const diverseReserve = [
+      ...reserveBase,
+      { ...makePiece('KNIGHT', -1, -1, 'black', 0, 'flex-knight'), zone: 'reserve' as const },
+      { ...makePiece('LANCER', -1, -1, 'black', 0, 'flex-lancer'), zone: 'reserve' as const },
+    ]
+    const repeatedReserve = [
+      ...reserveBase,
+      { ...makePiece('KNIGHT', -1, -1, 'black', 0, 'repeat-knight-a'), zone: 'reserve' as const },
+      { ...makePiece('KNIGHT', -1, -1, 'black', 0, 'repeat-knight-b'), zone: 'reserve' as const },
+    ]
+    assert.ok(evaluateAiPosition(diverseReserve, 'black') > evaluateAiPosition(repeatedReserve, 'black'))
+  })
+
+  it('chooses only actions accepted by existing movement and Arata rules', () => {
+    const pieces = [
+      makePiece('MARSHAL', 0, 0, 'black', 0, 'ai-bm'),
+      makePiece('SOLDIER', 4, 4, 'black', 0, 'ai-soldier'),
+      makePiece('MARSHAL', 8, 8, 'white', 0, 'ai-wm'),
+    ]
+    const state = aiState(pieces)
+    const action = chooseAiAction(state)!
+    assert.ok(getAiCandidates(state).some((candidate) => JSON.stringify(candidate) === JSON.stringify(action)))
+    if (action.kind === 'move') assert.ok(executeMoveAction(pieces, action.pieceId, action.file, action.rank, action.moveAction))
+    else assert.ok(executeArata(pieces, action.pieceId, action.file, action.rank, action.betray))
+  })
+
+  it('returns no action after game over or during setup', () => {
+    const pieces = [makePiece('MARSHAL', 0, 0, 'black', 0), makePiece('MARSHAL', 8, 8, 'white', 0)]
+    assert.equal(chooseAiAction(aiState(pieces, { winner: 'white' })), null)
+    assert.equal(chooseAiAction({ ...aiState(pieces), phase: 'setup' }), null)
+  })
+
+  it('never chooses a move that exposes its Marshal', () => {
+    const pieces = [
+      makePiece('MARSHAL', 4, 4, 'black', 0, 'safe-bm'),
+      makePiece('GENERAL', 4, 3, 'black', 0, 'safety-blocker'),
+      makePiece('GENERAL', 4, 0, 'white', 0, 'threat'),
+      makePiece('MARSHAL', 8, 8, 'white', 0, 'safe-wm'),
+    ]
+    const action = chooseAiAction(aiState(pieces))!
+    const result = action.kind === 'move'
+      ? executeMoveAction(pieces, action.pieceId, action.file, action.rank, action.moveAction)!
+      : executeArata(pieces, action.pieceId, action.file, action.rank, action.betray)!
+    assert.equal(isMarshalSafe(result.pieces, 'black'), true)
+    assert.notDeepEqual(action.kind === 'move' ? [action.pieceId, action.file, action.rank] : [], ['safety-blocker', 3, 3])
+  })
+
+  it('selects MOVE, STACK, CAPTURE and ARATA when those actions are the best legal choices', () => {
+    const move = chooseAiAction(aiState([
+      makePiece('MARSHAL', 0, 0, 'black', 0), makePiece('SOLDIER', 4, 4, 'black', 0), makePiece('MARSHAL', 8, 8, 'white', 0),
+    ]))!
+    assert.equal(move.kind, 'move')
+    if (move.kind === 'move') assert.equal(move.moveAction, 'MOVE')
+
+    const stack = chooseAiAction(aiState([
+      makePiece('MARSHAL', 0, 0, 'black', 0), makePiece('GENERAL', 4, 4, 'black', 0),
+      makePiece('SOLDIER', 4, 5, 'black', 0), makePiece('MARSHAL', 8, 8, 'white', 0),
+    ]))!
+    assert.equal(stack.kind, 'move')
+    if (stack.kind === 'move') assert.equal(stack.moveAction, 'STACK')
+
+    const capture = chooseAiAction(aiState([
+      makePiece('MARSHAL', 0, 0, 'black', 0), makePiece('GENERAL', 4, 4, 'black', 0),
+      makePiece('SOLDIER', 4, 5, 'white', 0), makePiece('MARSHAL', 8, 8, 'white', 0),
+    ]))!
+    assert.equal(capture.kind, 'move')
+    if (capture.kind === 'move') assert.equal(capture.moveAction, 'CAPTURE')
+
+    const arataState = aiState([
+      makePiece('MARSHAL', 4, 0, 'black', 0), makePiece('MARSHAL', 8, 8, 'white', 0),
+      { ...makePiece('GENERAL', -1, -1, 'black', 0, 'reserve-general'), zone: 'reserve' },
+    ])
+    const arata = chooseAiAction(arataState)!
+    assert.equal(arata.kind, 'arata')
+    assert.ok(simulateAiAction(arataState, arata))
+  })
+
+  it('takes an available winning Marshal capture', () => {
+    const pieces = [
+      makePiece('MARSHAL', 0, 0, 'black', 0, 'win-bm'),
+      makePiece('GENERAL', 4, 0, 'black', 0, 'winning-general'),
+      makePiece('MARSHAL', 4, 4, 'white', 0, 'losing-marshal'),
+    ]
+    const action = chooseAiAction(aiState(pieces))!
+    assert.deepEqual(action, { kind: 'move', pieceId: 'winning-general', file: 4, rank: 4, moveAction: 'CAPTURE' })
+  })
+
+  it('searches the opponent reply and avoids an attractive capture that loses a General', () => {
+    const pieces = [
+      makePiece('MARSHAL', 0, 0, 'black', 0, 'reply-bm'),
+      makePiece('GENERAL', 4, 3, 'black', 0, 'exposed-general'),
+      makePiece('SOLDIER', 4, 4, 'white', 0, 'bait-soldier'),
+      makePiece('GENERAL', 4, 8, 'white', 0, 'reply-general'),
+      makePiece('MARSHAL', 8, 8, 'white', 0, 'reply-wm'),
+    ]
+    const action = chooseAiAction(aiState(pieces))!
+    assert.notDeepEqual(action, { kind: 'move', pieceId: 'exposed-general', file: 4, rank: 4, moveAction: 'CAPTURE' })
+    if (action.kind === 'move') {
+      const next = executeMoveAction(pieces, action.pieceId, action.file, action.rank, action.moveAction)!
+      assert.equal(isMarshalSafe(next.pieces, 'black'), true)
+    }
+  })
+
+  it('search considers legal betrayal exchanges and keeps every generated action engine-valid', () => {
+    const pieces = [
+      makePiece('MARSHAL', 0, 0, 'black', 0, 'betray-bm'),
+      makePiece('SOLDIER', 2, 2, 'black', 0, 'tactician-base'),
+      makePiece('TACTICIAN', 2, 2, 'black', 1, 'betray-tactician'),
+      makePiece('SOLDIER', 2, 4, 'white', 0, 'betray-target'),
+      makePiece('KNIGHT', 2, 4, 'black', 1, 'tower-friend'),
+      { ...makePiece('SOLDIER', -1, -1, 'black', 0, 'reserve-match'), zone: 'reserve' as const },
+      makePiece('MARSHAL', 8, 8, 'white', 0, 'betray-wm'),
+    ]
+    const state = aiState(pieces)
+    const candidates = getAiCandidates(state)
+    for (const candidate of candidates) {
+      const result = candidate.kind === 'move'
+        ? executeMoveAction(pieces, candidate.pieceId, candidate.file, candidate.rank, candidate.moveAction)
+        : executeArata(pieces, candidate.pieceId, candidate.file, candidate.rank, candidate.betray)
+      assert.ok(result)
+      assert.ok(isMarshalSafe(result.pieces, 'black') || ('marshalCaptured' in result && result.marshalCaptured))
+    }
+    const action = chooseAiAction(state)
+    assert.ok(action)
+    if (action?.kind === 'move' && action.moveAction === 'BETRAY') assert.equal(action.pieceId, 'betray-tactician')
+    const betrayal = candidates.find((candidate) => candidate.kind === 'move' && candidate.moveAction === 'BETRAY')
+    assert.ok(betrayal)
+    const exchanged = simulateAiAction(state, betrayal!)
+    assert.ok(exchanged?.pieces.some((piece) => piece.id === 'betray-target' && piece.zone === 'captured'))
+    assert.ok(exchanged?.pieces.some((piece) => piece.id === 'reserve-match' && piece.zone === 'board'))
+  })
+
+  it('treats the fourth full-position occurrence as a draw without mutating real history', () => {
+    const pieces = [
+      makePiece('MARSHAL', 0, 0, 'black', 0, 'repeat-bm'),
+      makePiece('GENERAL', 4, 4, 'black', 0, 'repeat-general'),
+      makePiece('MARSHAL', 8, 8, 'white', 0, 'repeat-wm'),
+      { ...makePiece('SOLDIER', -1, -1, 'black', 0, 'repeat-reserve'), zone: 'reserve' as const },
+    ]
+    const state = aiState(pieces)
+    const history: Record<string, number> = {}
+    for (const candidate of getAiCandidates(state)) {
+      const result = candidate.kind === 'move'
+        ? executeMoveAction(pieces, candidate.pieceId, candidate.file, candidate.rank, candidate.moveAction)
+        : executeArata(pieces, candidate.pieceId, candidate.file, candidate.rank, candidate.betray)
+      if (!result) continue
+      const key = positionKey(result.pieces, 'white')
+      history[key] = 3
+    }
+    const inputHistory = { ...history }
+    const result = searchAiAction({ ...state, positionHistory: history })
+    assert.ok(result.action)
+    const simulated = simulateAiAction({ ...state, positionHistory: history }, result.action!)
+    assert.equal(simulated?.draw, true)
+    assert.deepEqual(history, inputHistory)
+    assert.ok(result.nodesVisited <= 192)
+  })
+
+  it('reports search cutoffs and still returns an engine-legal action', () => {
+    const pieces: EnginePiece[] = [
+      makePiece('MARSHAL', 0, 0, 'black', 0, 'limit-bm'),
+      makePiece('GENERAL', 4, 4, 'black', 0, 'limit-general'),
+      makePiece('MARSHAL', 8, 8, 'white', 0, 'limit-wm'),
+      ...Array.from({ length: 5 }, (_, index) => ({
+        ...makePiece('SOLDIER', -1, -1, 'black', 0, `limit-reserve-${index}`), zone: 'reserve' as const,
+      })),
+    ]
+    const result = searchAiAction(aiState(pieces))
+    assert.ok(result.action)
+    assert.equal(result.completed, false)
+    assert.ok(result.cutoffReason)
+    assert.ok(result.nodesVisited <= 192)
+    assert.equal(result.rootEvaluationComplete, true)
+    assert.equal(result.rootActionsEvaluated, getAiCandidates(aiState(pieces)).length)
+    const action = result.action!
+    assert.ok(action.kind === 'move'
+      ? executeMoveAction(pieces, action.pieceId, action.file, action.rank, action.moveAction)
+      : executeArata(pieces, action.pieceId, action.file, action.rank, action.betray))
+  })
+
+  it('preserves a Marshal win and every required defensive reply beyond the deeper-search root limit', () => {
+    const winning = aiState([
+      makePiece('MARSHAL', 0, 0, 'black', 0, 'root-win-bm'),
+      makePiece('GENERAL', 4, 0, 'black', 0, 'root-win-general'),
+      makePiece('MARSHAL', 4, 4, 'white', 0, 'root-win-wm'),
+    ])
+    const win = searchAiAction(winning, 'black', { maxDepth: 1, maxNodes: 1, maxRootActions: 1, timeBudgetMs: 1000 })
+    assert.deepEqual(win.action, { kind: 'move', pieceId: 'root-win-general', file: 4, rank: 4, moveAction: 'CAPTURE' })
+    assert.equal(win.rootEvaluationComplete, true)
+
+    const threatened = aiState([
+      makePiece('MARSHAL', 4, 4, 'black', 0, 'root-safe-bm'),
+      makePiece('GENERAL', 0, 4, 'white', 0, 'root-threat-wg'),
+      makePiece('MARSHAL', 8, 8, 'white', 0, 'root-safe-wm'),
+    ])
+    const defense = searchAiAction(threatened, 'black', { maxDepth: 1, maxNodes: 1, maxRootActions: 1, timeBudgetMs: 1000 })
+    assert.ok(defense.action)
+    assert.equal(defense.rootCandidatesSelected, getAiCandidates(threatened).length)
+    const defended = defense.action!.kind === 'move'
+      ? executeMoveAction(threatened.pieces, defense.action!.pieceId, defense.action!.file, defense.action!.rank, defense.action!.moveAction)!
+      : executeArata(threatened.pieces, defense.action!.pieceId, defense.action!.file, defense.action!.rank, defense.action!.betray)!
+    assert.equal(isMarshalSafe(defended.pieces, 'black'), true)
+  })
+
+  it('fully evaluates a reserve-heavy root wider than the node budget before returning its best preliminary action', () => {
+    const pieces: EnginePiece[] = [
+      makePiece('MARSHAL', 0, 0, 'black', 0, 'wide-bm'),
+      makePiece('GENERAL', 4, 4, 'black', 0, 'wide-general'),
+      makePiece('MARSHAL', 8, 8, 'white', 0, 'wide-wm'),
+      ...(['SOLDIER', 'GENERAL', 'TACTICIAN', 'ARCHER', 'KNIGHT'] as const).map((type, index) => ({
+        ...makePiece(type, -1, -1, 'black', 0, `wide-reserve-${index}`), zone: 'reserve' as const,
+      })),
+    ]
+    const state = aiState(pieces)
+    const legalActions = getAiCandidates(state)
+    const result = searchAiAction(state, 'black', { timeBudgetMs: 1000 })
+    assert.ok(legalActions.length > 192)
+    assert.equal(result.rootEvaluationComplete, true)
+    assert.equal(result.rootActionsEvaluated, legalActions.length)
+    assert.equal(result.completedDepth, 1)
+    assert.equal(result.cutoffReason, 'node-and-candidate-limits')
+    assert.equal(result.rootCandidatesSelected, 96)
+    assert.equal(result.rootCandidatesSearched, 96)
+    assert.ok(result.action)
+    assert.notDeepEqual(result.action, legalActions[0])
+    assert.ok(legalActions.some((action) => JSON.stringify(action) === JSON.stringify(result.action)))
+  })
+
+  it('keeps the completed depth-one action when depth two hits the node budget', () => {
+    const state = aiState([
+      makePiece('MARSHAL', 0, 0, 'black', 0, 'iter-bm'),
+      makePiece('GENERAL', 4, 4, 'black', 0, 'iter-general'),
+      makePiece('MARSHAL', 8, 8, 'white', 0, 'iter-wm'),
+    ])
+    const shallow = searchAiAction(state, 'black', { maxDepth: 1, maxNodes: 24, timeBudgetMs: 1000 })
+    const iterative = searchAiAction(state, 'black', { maxDepth: 3, maxNodes: 24, timeBudgetMs: 1000 })
+    assert.equal(shallow.completed, true)
+    assert.equal(shallow.completedDepth, 1)
+    assert.equal(iterative.completed, false)
+    assert.equal(iterative.completedDepth, 1)
+    assert.deepEqual(iterative.action, shallow.action)
+  })
+
+  it('orders moves deterministically and returns a legal result under a time cutoff', () => {
+    const state = aiState([
+      makePiece('MARSHAL', 0, 0, 'black', 0, 'order-bm'),
+      makePiece('GENERAL', 4, 4, 'black', 0, 'order-general'),
+      makePiece('MARSHAL', 8, 8, 'white', 0, 'order-wm'),
+    ])
+    const first = searchAiAction(state, 'black', { maxDepth: 1, maxNodes: 24, timeBudgetMs: 1000 })
+    const second = searchAiAction(state, 'black', { maxDepth: 1, maxNodes: 24, timeBudgetMs: 1000 })
+    assert.deepEqual(first.action, second.action)
+    assert.equal(first.nodesVisited, second.nodesVisited)
+
+    const timed = searchAiAction(state, 'black', { maxDepth: 3, maxNodes: 192, timeBudgetMs: 0 })
+    assert.equal(timed.completedDepth, 0)
+    assert.equal(timed.cutoffReason, 'time-limit')
+    assert.ok(timed.elapsedMs >= 0)
+    assert.ok(timed.action)
+    const action = timed.action!
+    assert.ok(action.kind === 'move'
+      ? executeMoveAction(state.pieces, action.pieceId, action.file, action.rank, action.moveAction)
+      : executeArata(state.pieces, action.pieceId, action.file, action.rank, action.betray))
+  })
+
+  it('runs after the human turn and rejects human input during the AI turn', () => {
+    const pieces = [
+      asExhibitionPiece(makePiece('MARSHAL', 4, 0, 'black', 0, 'local-bm')),
+      asExhibitionPiece(makePiece('MARSHAL', 4, 8, 'white', 0, 'local-wm')),
+    ]
+    useGungiStore.setState({
+      phase: 'play', playMode: 'ai', humanPlayer: 'black', currentTurn: 'black', pieces,
+      capturedPieces: [], gameOver: null, selectedId: null, selectedReserveId: null,
+      validMoves: [], validArataSquares: [], pendingChoice: null, pendingArataChoice: null,
+      positionHistory: {},
+    })
+    useGungiStore.getState().selectPiece('local-bm')
+    useGungiStore.getState().moveSelectedTo(5, 0)
+    assert.equal(useGungiStore.getState().currentTurn, 'white')
+    const beforeHumanAttempt = useGungiStore.getState().pieces
+    useGungiStore.getState().selectPiece('local-wm')
+    assert.equal(useGungiStore.getState().selectedId, null)
+    assert.equal(useGungiStore.getState().pieces, beforeHumanAttempt)
+    useGungiStore.getState().performAiTurn()
+    assert.equal(useGungiStore.getState().currentTurn, 'black')
+    assert.equal(useGungiStore.getState().gameOver, null)
+  })
+})
+
+function assertFreshMatchState() {
+  const state = useGungiStore.getState()
+  assert.equal(state.phase, 'setup')
+  assert.equal(state.currentTurn, 'black')
+  assert.equal(state.setupFirstPlayer, null)
+  assert.deepEqual(state.setupDone, { black: false, white: false })
+  assert.equal(state.gameOver, null)
+  assert.equal(state.capturedPieces.length, 0)
+  assert.equal(state.pieces.filter((piece) => piece.zone === 'board').length, 0)
+  assert.equal(state.pieces.filter((piece) => piece.zone === 'captured').length, 0)
+  for (const player of ['black', 'white'] as const) {
+    assert.equal(state.pieces.filter((piece) => piece.player === player && piece.zone === 'reserve').length, 25)
+  }
+  assert.equal(Object.keys(state.positionHistory).length, 0)
+  assert.equal(state.selectedId, null)
+  assert.equal(state.selectedReserveId, null)
+  assert.equal(state.pendingChoice, null)
+  assert.equal(state.pendingArataChoice, null)
+  assert.equal(state.hoveredId, null)
+  assert.equal(state.hoveredSquare, null)
+}
