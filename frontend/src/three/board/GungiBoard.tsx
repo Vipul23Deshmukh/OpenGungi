@@ -69,7 +69,7 @@ export function GungiBoard() {
   const showLabels = useGungiStore((s) => s.showLabels)
   const showZones = useGungiStore((s) => s.showZones)
   const hoverSquare = useGungiStore((s) => s.hoverSquare)
-  const moveSelectedTo = useGungiStore((s) => s.moveSelectedTo)
+  const clickSquare = useGungiStore((s) => s.clickSquare)
 
   const validMoveMap = useMemo(() => {
     const map = new Map<string, (typeof validMoves)[number]>()
@@ -232,9 +232,7 @@ export function GungiBoard() {
 
         const handleClick = (e: ThreeEvent<MouseEvent>) => {
           e.stopPropagation()
-          if (selectedId || selectedReserveId) {
-            moveSelectedTo(file, rank)
-          }
+          clickSquare(file, rank)
         }
 
         const handlePointerOver = (e: ThreeEvent<PointerEvent>) => {

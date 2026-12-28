@@ -75,6 +75,148 @@ function has(set: Set<string>, file: number, rank: number): boolean {
   return set.has(squareKey(file, rank))
 }
 
+describe('Gameplay from setup', () => {
+  it('selects top pieces, moves both players, stacks and captures through square clicks', () => {
+    const store = useGungiStore
+    const state = () => store.getState()
+    state().resetBoard()
+    state().setPlayMode('local')
+    state().selectSetupFirstPlayer('black')
+    const place = (player: Player, type: PieceType, file: number, rank: number) => {
+      const piece = state().pieces.find((p) => p.player === player && p.type === type && p.zone === 'reserve')!
+      state().selectReservePiece(piece.id)
+      state().clickSquare(file, rank)
+      assert.equal(state().pieces.find((p) => p.id === piece.id)?.zone, 'board')
+      return piece.id
+    }
+    place('black', 'MARSHAL', 0, 0)
+    place('white', 'MARSHAL', 8, 8)
+    const general = place('black', 'GENERAL', 4, 1)
+    const soldier = place('white', 'SOLDIER', 4, 6)
+    const base = place('black', 'SOLDIER', 4, 2)
+    place('white', 'SOLDIER', 7, 6)
+    state().finishSetup()
+    state().finishSetup()
+    assert.equal(state().phase, 'play')
+    assert.deepEqual(state().setupDone, { black: true, white: true })
+    assert.equal(state().currentTurn, 'black')
+    assert.equal(state().selectedReserveId, null)
+
+    state().clickSquare(4, 1)
+    assert.equal(state().selectedId, general)
+    assert.ok(state().validMoves.some((m) => m.file === 5 && m.rank === 1 && m.actions.includes('MOVE')))
+    state().clickSquare(8, 0)
+    assert.equal(state().currentTurn, 'black', 'invalid destinations do not end a turn')
+    state().clickSquare(5, 1)
+    assert.equal(state().pieces.find((p) => p.id === general)?.file, 5)
+    assert.equal(state().currentTurn, 'white')
+    state().clickSquare(4, 6)
+    assert.equal(state().selectedId, soldier)
+    assert.ok(state().validMoves.some((m) => m.file === 4 && m.rank === 5))
+    state().clickSquare(4, 5)
+    assert.equal(state().currentTurn, 'black')
+    assert.equal(state().pieces.find((p) => p.id === soldier)?.rank, 5)
+
+    state().clickSquare(5, 1)
+    state().clickSquare(4, 2)
+    assert.equal(state().pieces.find((p) => p.id === general)?.stack, 1)
+    assert.equal(state().currentTurn, 'white')
+    state().clickSquare(4, 5)
+    state().clickSquare(4, 4)
+    assert.equal(state().currentTurn, 'black')
+    // A ray hit on the buried model must select the top, not the base.
+    state().selectPiece(base)
+    assert.equal(state().selectedId, general)
+    state().clickSquare(4, 4)
+    assert.deepEqual(state().pendingChoice?.actions, ['STACK', 'CAPTURE'])
+    assert.equal(state().currentTurn, 'black')
+    state().resolvePendingChoice('ARATA')
+    assert.equal(state().currentTurn, 'black')
+    state().resolvePendingChoice('CAPTURE')
+    assert.equal(state().pieces.find((p) => p.id === soldier)?.zone, 'captured')
+    assert.equal(state().pieces.find((p) => p.id === general)?.rank, 4)
+    assert.equal(state().currentTurn, 'white')
+    assert.equal(state().pendingChoice, null)
+    state().resetBoard()
+  })
+
+  it('waits for both players to finish even if the second player finishes first', () => {
+    const state = () => useGungiStore.getState()
+    state().resetBoard()
+    state().selectSetupFirstPlayer('black')
+    for (const [player, file, rank] of [['black', 0, 0], ['white', 8, 8]] as const) {
+      const marshal = state().pieces.find((p) => p.player === player && p.type === 'MARSHAL')!
+      state().selectReservePiece(marshal.id)
+      state().clickSquare(file, rank)
+    }
+    // Black places another piece to give White the next setup turn.
+    const soldier = state().pieces.find((p) => p.player === 'black' && p.type === 'SOLDIER')!
+    state().selectReservePiece(soldier.id)
+    state().clickSquare(1, 0)
+    state().finishSetup()
+    assert.equal(state().phase, 'setup')
+    assert.equal(state().setupDone.white, true)
+    assert.equal(state().setupDone.black, false)
+    state().finishSetup()
+    assert.equal(state().phase, 'play')
+    assert.equal(state().currentTurn, 'black')
+    state().resetBoard()
+  })
+
+  it('keeps Arata and Tactician betrayal choices legal and switches turns only on resolution', () => {
+    const state = () => useGungiStore.getState()
+    const piece = (type: PieceType, file: number, rank: number, player: Player, stack = 0) => ({
+      ...makePiece(type, file, rank, player, stack),
+      slot: 0, heldBy: null, rotation: 0, motion: 'settle' as const,
+    })
+    const blackMarshal = piece('MARSHAL', 0, 0, 'black')
+    const whiteMarshal = piece('MARSHAL', 8, 8, 'white')
+    const tactician = piece('TACTICIAN', 4, 1, 'black')
+    const enemy = piece('SOLDIER', 4, 3, 'white')
+    const reserve = { ...piece('SOLDIER', -1, -1, 'black'), zone: 'reserve' as const }
+    const reserveTactician = { ...piece('TACTICIAN', -1, -1, 'black'), zone: 'reserve' as const }
+    const start = (pieces: ReturnType<typeof piece>[]) => useGungiStore.setState({
+      phase: 'play', playMode: 'local', currentTurn: 'black', pieces,
+      capturedPieces: [], gameOver: null, selectedId: null, selectedReserveId: null,
+      validMoves: [], validArataSquares: [], pendingChoice: null, pendingArataChoice: null,
+      positionHistory: {},
+    })
+    start([blackMarshal, whiteMarshal, tactician, enemy, reserve])
+    state().clickSquare(4, 1)
+    state().clickSquare(4, 3)
+    assert.ok(state().pendingChoice?.actions.includes('BETRAY'))
+    state().clickSquare(0, 0)
+    assert.equal(state().selectedId, tactician.id, 'choice cannot be interrupted by board clicks')
+    assert.equal(state().currentTurn, 'black')
+    state().resolvePendingChoice('BETRAY')
+    assert.equal(state().currentTurn, 'white')
+    assert.equal(state().pieces.find((p) => p.id === enemy.id)?.zone, 'captured')
+    assert.equal(state().pieces.find((p) => p.id === reserve.id)?.zone, 'board')
+
+    // Arata may exchange an enemy beneath a friendly top on a mixed tower.
+    const friendlyTop = piece('SOLDIER', 4, 3, 'black', 1)
+    const replacement = { ...reserve, id: 'replacement-soldier' }
+    start([blackMarshal, whiteMarshal, enemy, friendlyTop, replacement, reserveTactician])
+    state().selectReservePiece(reserveTactician.id)
+    state().clickSquare(4, 3)
+    assert.ok(state().pendingArataChoice)
+    assert.equal(state().currentTurn, 'black')
+    state().resolveArataBetrayal(true)
+    assert.equal(state().currentTurn, 'white')
+    assert.equal(state().pieces.find((p) => p.id === enemy.id)?.zone, 'captured')
+    assert.equal(state().pieces.find((p) => p.id === reserveTactician.id)?.stack, 2)
+
+    start([blackMarshal, whiteMarshal, reserve])
+    state().selectReservePiece(reserve.id)
+    state().clickSquare(8, 8)
+    assert.equal(state().currentTurn, 'black', 'illegal Arata does not end the turn')
+    state().clickSquare(1, 0)
+    assert.equal(state().pieces.find((p) => p.id === reserve.id)?.zone, 'board')
+    assert.equal(state().currentTurn, 'white')
+    state().resetBoard()
+  })
+})
+
 describe('Gungi 2022 Movement Engine', () => {
   it('registers movement patterns for all 14 canonical pieces', () => {
     for (const type of PIECE_ORDER) {

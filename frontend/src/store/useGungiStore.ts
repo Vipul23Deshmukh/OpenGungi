@@ -9,6 +9,8 @@ import {
   executeArata,
   executeSetupPlacement,
   executeMoveAction,
+  buildBoardSnapshot,
+  squareKey,
   getMateResult,
   getValidArataSquares,
   getValidSetupSquares,
@@ -59,6 +61,7 @@ interface GungiState {
   positionHistory: Record<string, number>
 
   selectPiece: (id: string | null) => void
+  clickSquare: (file: number, rank: number) => void
   selectReservePiece: (id: string | null) => void
   hoverPiece: (id: string | null) => void
   hoverSquare: (square: SquareRef | null) => void
@@ -98,6 +101,8 @@ function applyAction(
   action: MoveActionType,
 ): Partial<GungiState> | null {
   if (state.phase !== 'play' || state.gameOver) return null
+  const movingPiece = state.pieces.find((p) => p.id === pieceId)
+  if (!movingPiece || movingPiece.player !== state.currentTurn) return null
   const result = executeMoveAction(state.pieces, pieceId, file, rank, action)
   if (!result) return null
   if (!result.marshalCaptured && !isMarshalSafe(result.pieces, movingPlayer(state.pieces, pieceId))) return null
@@ -191,7 +196,7 @@ export const useGungiStore = create<GungiState>((set, get) => ({
 
   selectPiece: (id) => {
     const state = get()
-    if (state.gameOver || !isHumanTurn(state)) return
+    if (state.gameOver || state.pendingChoice || state.pendingArataChoice || !isHumanTurn(state)) return
 
     if (id === null) {
       set({
@@ -206,6 +211,15 @@ export const useGungiStore = create<GungiState>((set, get) => ({
 
     const piece = state.pieces.find((p) => p.id === id)
     if (!piece || piece.zone !== 'board') return
+
+    // A lower 3D model can be hit before the top model of a tower.
+    // Always interpret a board click as a click on the top of that square.
+    const top = buildBoardSnapshot(state.pieces).get(squareKey(piece.file, piece.rank))?.topPiece
+    if (!top) return
+    if (top.id !== id) {
+      state.selectPiece(top.id)
+      return
+    }
 
     // If a reserve piece is active and player clicks a friendly piece, try Arata stacking
     if (state.selectedReserveId && piece.player === state.currentTurn) {
@@ -242,9 +256,23 @@ export const useGungiStore = create<GungiState>((set, get) => ({
     })
   },
 
+  clickSquare: (file, rank) => {
+    if (!isValidSquare(file, rank)) return
+    const state = get()
+    if (state.gameOver || state.pendingChoice || state.pendingArataChoice || !isHumanTurn(state)) return
+    if (state.selectedReserveId || state.selectedId) {
+      if (state.selectedReserveId || state.validMoves.some((m) => m.file === file && m.rank === rank)) {
+        state.moveSelectedTo(file, rank)
+        return
+      }
+    }
+    const top = buildBoardSnapshot(state.pieces).get(squareKey(file, rank))?.topPiece
+    if (top) state.selectPiece(top.id)
+  },
+
   selectReservePiece: (id) => {
     const state = get()
-    if (state.gameOver || !isHumanTurn(state)) return
+    if (state.gameOver || state.pendingChoice || state.pendingArataChoice || !isHumanTurn(state)) return
 
     if (!id || id === state.selectedReserveId) {
       set({ selectedReserveId: null, validArataSquares: [] })
@@ -279,7 +307,7 @@ export const useGungiStore = create<GungiState>((set, get) => ({
   deployReserveTo: (file, rank) => {
     if (!isValidSquare(file, rank)) return
     const state = get()
-    if (state.gameOver || !isHumanTurn(state) || !state.selectedReserveId) return
+    if (state.gameOver || state.pendingChoice || state.pendingArataChoice || !isHumanTurn(state) || !state.selectedReserveId) return
 
     const piece = state.pieces.find((p) => p.id === state.selectedReserveId)
     if (!piece || piece.player !== state.currentTurn) return
@@ -289,8 +317,7 @@ export const useGungiStore = create<GungiState>((set, get) => ({
       if (state.setupDone[piece.player]) return
       const result = executeSetupPlacement(state.pieces, piece.id, file, rank)
       if (!result) return
-      const secondPlayer = nextPlayer(state.setupFirstPlayer)
-      const keepTurn = state.setupDone[state.setupFirstPlayer] && state.currentTurn === secondPlayer
+      const keepTurn = state.setupDone[nextPlayer(state.currentTurn)]
       set({
         pieces: result.pieces.map((p) => p.id === piece.id ? { ...p, motion: 'place' as const, heldBy: null } : p),
         currentTurn: keepTurn ? state.currentTurn : nextPlayer(state.currentTurn),
@@ -354,8 +381,8 @@ export const useGungiStore = create<GungiState>((set, get) => ({
     if (state.phase !== 'setup' || state.gameOver || !state.setupFirstPlayer) return
     const player = state.currentTurn
     if (state.setupDone[player] || !state.pieces.some((p) => p.player === player && p.type === 'MARSHAL' && p.zone === 'board')) return
-    const isSecondPlayer = player !== state.setupFirstPlayer
-    if (isSecondPlayer) {
+    const other = nextPlayer(player)
+    if (state.setupDone[other]) {
       const key = positionKey(state.pieces, state.setupFirstPlayer)
       set({
         phase: 'play',
@@ -366,10 +393,11 @@ export const useGungiStore = create<GungiState>((set, get) => ({
         selectedId: null,
         validMoves: [],
         validArataSquares: [],
+        pendingChoice: null,
+        pendingArataChoice: null,
         log: [makeLog(`Setup complete — ${state.setupFirstPlayer === 'black' ? 'Black' : 'Ivory'} to move`), ...state.log].slice(0, 8),
       })
     } else {
-      const other = nextPlayer(player)
       set({
         setupDone: { ...state.setupDone, [player]: true },
         currentTurn: other,
@@ -377,6 +405,8 @@ export const useGungiStore = create<GungiState>((set, get) => ({
         selectedId: null,
         validMoves: [],
         validArataSquares: [],
+        pendingChoice: null,
+        pendingArataChoice: null,
         log: [makeLog(`${player === 'black' ? 'Black' : 'Ivory'} is done setting up; ${other === 'black' ? 'Black' : 'Ivory'} continues`), ...state.log].slice(0, 8),
       })
     }
@@ -401,7 +431,7 @@ export const useGungiStore = create<GungiState>((set, get) => ({
   moveSelectedTo: (file, rank) => {
     if (!isValidSquare(file, rank)) return
     const state = get()
-    if (state.gameOver || !isHumanTurn(state)) return
+    if (state.gameOver || state.pendingChoice || state.pendingArataChoice || !isHumanTurn(state)) return
 
     // Delegate to Arata when a reserve piece is selected
     if (state.selectedReserveId) {
@@ -462,6 +492,7 @@ export const useGungiStore = create<GungiState>((set, get) => ({
     const state = get()
     if (!state.pendingChoice || state.gameOver || state.phase !== 'play' || !isHumanTurn(state)) return
     const { pieceId, file, rank } = state.pendingChoice
+    if (state.selectedId !== pieceId || !state.pendingChoice.actions.includes(action)) return
     const patch = applyAction(state, pieceId, file, rank, action)
     if (patch) set(patch)
   },
