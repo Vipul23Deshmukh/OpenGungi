@@ -12,6 +12,7 @@
     "preview": "vite preview",
     "typecheck": "tsc -b --pretty false",
     "test": "node --experimental-strip-types --test src/engine/movementEngine.test.ts",
+    "benchmark:ai": "node --experimental-strip-types src/ai/benchmark.ts",
     "verify:registry": "node scripts/verify-pieces.mjs"
   },
   "dependencies": {

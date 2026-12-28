@@ -11,7 +11,7 @@ interface GungiPieceProps {
 export function GungiPiece({ piece }: GungiPieceProps) {
   const selectedId = useGungiStore((s) => s.selectedId)
   const hoveredId = useGungiStore((s) => s.hoveredId)
-  const selectPiece = useGungiStore((s) => s.selectPiece)
+  const clickSquare = useGungiStore((s) => s.clickSquare)
   const hoverPiece = useGungiStore((s) => s.hoverPiece)
 
   const isSelected = selectedId === piece.id
@@ -20,7 +20,7 @@ export function GungiPiece({ piece }: GungiPieceProps) {
 
   const handleClick = (e: ThreeEvent<MouseEvent>) => {
     e.stopPropagation()
-    selectPiece(piece.id)
+    clickSquare(piece.file, piece.rank)
   }
 
   const handlePointerOver = (e: ThreeEvent<PointerEvent>) => {

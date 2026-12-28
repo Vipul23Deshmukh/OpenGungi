@@ -53,7 +53,7 @@ export interface SquareStackInfo {
   height: PieceTier
 }
 
-export type MoveActionType = 'MOVE' | 'STACK' | 'CAPTURE' | 'ARATA'
+export type MoveActionType = 'MOVE' | 'STACK' | 'BETRAY' | 'CAPTURE' | 'ARATA'
 
 export interface ArataSquare {
   file: number
@@ -68,6 +68,7 @@ export interface ArataResult<T extends EnginePiece = EnginePiece> {
   action: 'ARATA'
   newTier: PieceTier
   deployedPiece: T
+  capturedPieces: T[]
 }
 
 export interface ValidMoveSquare {
